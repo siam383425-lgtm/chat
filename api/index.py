@@ -25,6 +25,39 @@ messages.create_index([('user_id', 1), ('created_at', 1)])
 
 
 # ==========================================
+#   HELPERS
+# ==========================================
+def admin_ok():
+    """Check X-Admin-Pin header against ADMIN_PIN."""
+    pin = request.headers.get('X-Admin-Pin', '').strip()
+    return pin == ADMIN_PIN
+
+
+def msg_dict(m):
+    return {
+        'id': str(m['_id']),
+        'user_id': m['user_id'],
+        'sender': m['sender'],
+        'text': m['text'],
+        'is_onetime': m.get('is_onetime', 0),
+        'created_at': m['created_at'],
+        'expires_at': m.get('expires_at')
+    }
+
+
+# ==========================================
+#   HEALTH
+# ==========================================
+@app.route('/api/health')
+def health():
+    try:
+        client.admin.command('ping')
+        return jsonify({'ok': True, 'db': 'connected', 'name': DB_NAME})
+    except Exception as e:
+        return jsonify({'ok': False, 'error': str(e)}), 500
+
+
+# ==========================================
 #   ADMIN PIN VERIFY
 # ==========================================
 @app.route('/api/verify-pin', methods=['POST'])
@@ -45,11 +78,19 @@ def register():
     name = (data.get('name') or '').strip()
     if not name:
         return jsonify({'error': 'Name required'}), 400
+
     result = users.insert_one({'name': name, 'created_at': time.time()})
     uid = str(result.inserted_id)
     resp = jsonify({'user_id': uid, 'name': name})
-    resp.set_cookie('uid', uid, max_age=60 * 60 * 24 * 30,
-                    samesite='None', secure=True)
+
+    # ✅ Local (HTTP) + Vercel (HTTPS) dutoi te cookie set hobe
+    is_https = request.is_secure
+    resp.set_cookie(
+        'uid', uid,
+        max_age=60 * 60 * 24 * 30,
+        samesite='None' if is_https else 'Lax',
+        secure=is_https
+    )
     return resp
 
 
@@ -65,18 +106,6 @@ def me():
     if not u:
         return jsonify({'error': 'not found'}), 404
     return jsonify({'id': str(u['_id']), 'name': u['name']})
-
-
-def msg_dict(m):
-    return {
-        'id': str(m['_id']),
-        'user_id': m['user_id'],
-        'sender': m['sender'],
-        'text': m['text'],
-        'is_onetime': m.get('is_onetime', 0),
-        'created_at': m['created_at'],
-        'expires_at': m.get('expires_at')
-    }
 
 
 @app.route('/api/messages', methods=['GET', 'POST'])
@@ -98,8 +127,11 @@ def user_messages():
             return jsonify({'error': 'empty'}), 400
         now = time.time()
         messages.insert_one({
-            'user_id': uid, 'sender': 'user', 'text': text,
-            'is_onetime': onetime, 'created_at': now,
+            'user_id': uid,
+            'sender': 'user',
+            'text': text,
+            'is_onetime': onetime,
+            'created_at': now,
             'expires_at': (now + 10) if onetime else None
         })
 
@@ -113,26 +145,37 @@ def user_messages():
 
 
 # ==========================================
-#   ADMIN API
+#   ADMIN API  (🔐 PIN protected)
 # ==========================================
 @app.route('/api/admin/users')
 def admin_users():
+    if not admin_ok():
+        return jsonify({'error': 'unauthorized'}), 401
+
     user_list = list(users.find().sort('created_at', -1).limit(200))
     out = []
     for u in user_list:
         uid = str(u['_id'])
-        last_msg = messages.find_one({'user_id': uid}, sort=[('created_at', -1)])
+        last_msg = messages.find_one(
+            {'user_id': uid},
+            sort=[('created_at', -1)]
+        )
         last_admin = messages.find_one(
             {'user_id': uid, 'sender': 'admin'},
             sort=[('created_at', -1)]
         )
+
         if last_admin:
             unread = messages.count_documents({
-                'user_id': uid, 'sender': 'user',
+                'user_id': uid,
+                'sender': 'user',
                 'created_at': {'$gt': last_admin['created_at']}
             })
         else:
-            unread = messages.count_documents({'user_id': uid, 'sender': 'user'})
+            unread = messages.count_documents({
+                'user_id': uid,
+                'sender': 'user'
+            })
 
         out.append({
             'id': uid,
@@ -146,6 +189,9 @@ def admin_users():
 
 @app.route('/api/admin/messages/<uid>', methods=['GET', 'POST'])
 def admin_messages(uid):
+    if not admin_ok():
+        return jsonify({'error': 'unauthorized'}), 401
+
     if request.method == 'POST':
         data = request.get_json(silent=True) or {}
         text = (data.get('text') or '').strip()
@@ -154,8 +200,11 @@ def admin_messages(uid):
             return jsonify({'error': 'empty'}), 400
         now = time.time()
         messages.insert_one({
-            'user_id': uid, 'sender': 'admin', 'text': text,
-            'is_onetime': onetime, 'created_at': now,
+            'user_id': uid,
+            'sender': 'admin',
+            'text': text,
+            'is_onetime': onetime,
+            'created_at': now,
             'expires_at': (now + 10) if onetime else None
         })
 
